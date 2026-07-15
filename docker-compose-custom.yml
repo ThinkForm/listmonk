@@ -1,0 +1,121 @@
+services:
+  db:
+    image: postgres:17-alpine
+    restart: unless-stopped
+    networks:
+      - dokploy-network
+    environment:
+      - POSTGRES_USER=${LISTMONK_DB_USER}
+      - POSTGRES_PASSWORD=${LISTMONK_DB_PASSWORD}
+      - POSTGRES_DB=${LISTMONK_DB_NAME}
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${LISTMONK_DB_USER} -d ${LISTMONK_DB_NAME}"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+    volumes:
+      - listmonk-data:/var/lib/postgresql/data
+
+  app:
+    image: listmonk/listmonk:latest
+    restart: unless-stopped
+    networks:
+      - dokploy-network
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      - LISTMONK_app__address=0.0.0.0:9000
+      - LISTMONK_db__user=${LISTMONK_DB_USER}
+      - LISTMONK_db__password=${LISTMONK_DB_PASSWORD}
+      - LISTMONK_db__database=${LISTMONK_DB_NAME}
+      - LISTMONK_db__host=db
+      - LISTMONK_db__port=5432
+      - LISTMONK_db__ssl_mode=disable
+      - LISTMONK_smtp__host=${LISTMONK_smtp__host}
+      - LISTMONK_smtp__port=${LISTMONK_smtp__port}
+      - LISTMONK_smtp__user=${LISTMONK_smtp__user}
+      - LISTMONK_smtp__password=${LISTMONK_smtp__password}
+      - LISTMONK_smtp__auth_protocol=${LISTMONK_smtp__auth_protocol}
+      - LISTMONK_smtp__tls_enabled=${LISTMONK_smtp__tls_enabled}
+      - LISTMONK_smtp__hello_hostname=${LISTMONK_smtp__hello_hostname}
+      - TZ=${TIMEZONE}
+      - LISTMONK_MCP_URL=${LISTMONK_MCP_USERNAME}
+      - LISTMONK_MCP_USERNAME=${LISTMONK_MCP_USERNAME}
+      - LISTMONK_MCP_PASSWORD=${LISTMONK_MCP_PASSWORD}
+    command: [ sh, -c, "./listmonk --install --idempotent --yes --config '' && ./listmonk --upgrade --yes --config '' && ./listmonk --config ''" ]
+    volumes:
+      - listmonk-uploads:/listmonk/uploads
+
+  # One-shot: creates/re-passwords the read-only postgres_exporter role.
+  # Runs every deploy (restart: "no", re-run fresh each time) since the role
+  # can't be seeded via docker-entrypoint-initdb.d on an already-initialized
+  # data volume. This is Dokploy's raw-paste compose input (no git-tracked
+  # files available to mount), so the init SQL is generated inline via a
+  # quoted heredoc instead of a mounted file.
+  postgres-exporter-init:
+    image: postgres:17-alpine
+    restart: "no"
+    networks:
+      - dokploy-network
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      - PGHOST=db
+      - PGUSER=${LISTMONK_DB_USER}
+      - PGPASSWORD=${LISTMONK_DB_PASSWORD}
+      - PGDATABASE=${LISTMONK_DB_NAME}
+      - POSTGRES_EXPORTER_PASSWORD=${POSTGRES_EXPORTER_PASSWORD}
+    entrypoint:
+      - sh
+      - -c
+      - |
+        cat > /init.sql <<'SQL'
+        -- $$$$ not $$: Compose's own interpolation collapses every "$$" it
+        -- finds into a literal single "$" before this ever reaches the
+        -- container, so Postgres's dollar-quote delimiter needs doubling
+        -- here to survive as "$$" in the actual file (verified locally).
+        DO $$$$
+        BEGIN
+          IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = 'postgres_exporter') THEN
+            CREATE ROLE postgres_exporter LOGIN;
+          END IF;
+        END
+        $$$$;
+        ALTER ROLE postgres_exporter WITH PASSWORD :'exporter_password';
+        GRANT pg_monitor TO postgres_exporter;
+        SQL
+        psql -v ON_ERROR_STOP=1 -v exporter_password="$POSTGRES_EXPORTER_PASSWORD" -f /init.sql
+
+  # Exposed only on dokploy-network (to reach db) and tf-observability-agent
+  # (so this server's own Alloy can scrape it and push the metrics onward
+  # to the central Prometheus) — never published to the host. See
+  # thinkform-infra/observability-agent for the scrape config, and
+  # observability-core for the dashboard.
+  postgres-exporter:
+    image: quay.io/prometheuscommunity/postgres-exporter:v0.15.0
+    container_name: listmonk-postgres-exporter
+    restart: unless-stopped
+    networks:
+      - dokploy-network
+      - tf-observability-agent
+    depends_on:
+      postgres-exporter-init:
+        condition: service_completed_successfully
+    environment:
+      - DATA_SOURCE_NAME=host=db port=5432 user=postgres_exporter password=${POSTGRES_EXPORTER_PASSWORD} dbname=${LISTMONK_DB_NAME} sslmode=disable
+
+networks:
+  dokploy-network:
+    external: true
+  # Pre-existing network owned by thinkform-infra/observability-agent —
+  # lets this server's own Alloy scrape postgres-exporter without
+  # publishing it, then remote_write the metrics onward to Prometheus.
+  tf-observability-agent:
+    external: true
+
+volumes:
+  listmonk-uploads:
+  listmonk-data:
+    driver: local
